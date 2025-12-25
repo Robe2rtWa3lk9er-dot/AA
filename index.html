@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Controlled Christmas Tree</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Courier New', Courier, monospace; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10;
+            pointer-events: none; /* Let clicks pass through unless on buttons */
+            display: flex; flex-direction: column; justify-content: space-between; p-4;
+        }
+
+        .hud-text { color: rgba(255, 215, 0, 0.8); text-shadow: 0 0 10px rgba(255, 215, 0, 0.5); padding: 20px; }
+        h1 { font-size: 1.5rem; margin: 0; text-transform: uppercase; letter-spacing: 2px; }
+        .status { font-size: 0.9rem; margin-top: 10px; color: #fff; }
+        
+        .controls { pointer-events: auto; padding: 20px; text-align: center; }
+        #upload-btn {
+            background: linear-gradient(45deg, #8B0000, #ff3333);
+            border: 1px solid #FFD700; color: white; padding: 10px 20px;
+            cursor: pointer; font-weight: bold; text-transform: uppercase;
+            box-shadow: 0 0 15px rgba(139, 0, 0, 0.6); transition: 0.3s;
+        }
+        #upload-btn:hover { transform: scale(1.05); box-shadow: 0 0 25px rgba(255, 50, 50, 0.8); }
+        
+        /* Video hidden, used for processing */
+        #input-video { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; z-index: -1; }
+        
+        /* Loading Overlay */
+        #loader {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; z-index: 100; display: flex; justify-content: center; align-items: center;
+            color: #FFD700; flex-direction: column; transition: opacity 1s;
+        }
+        .spinner {
+            width: 50px; height: 50px; border: 3px solid #333; border-top: 3px solid #FFD700; border-radius: 50%;
+            animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        /* Gesture feedback */
+        #gesture-icon {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            font-size: 4rem; opacity: 0; transition: opacity 0.3s; pointer-events: none;
+            color: white; text-shadow: 0 0 20px rgba(255,255,255,0.8);
+        }
+    </style>
+    
+    <!-- Dependencies -->
+    <!-- Three.js -->
+    <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+    <!-- Post Processing -->
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js"></script>
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/RenderPass.js"></script>
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js"></script>
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/shaders/CopyShader.js"></script>
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/shaders/LuminosityHighPassShader.js"></script>
+    <script src="https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js"></script>
+    <!-- MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loader">
+        <div class="spinner"></div>
+        <div>INITIALIZING VISION SYSTEM...</div>
+        <div style="font-size: 0.8em; margin-top:10px; color:#888;">Please allow camera access</div>
+    </div>
+
+    <div id="ui-layer">
+        <div class="hud-text">
+            <h1>XMAS PARTICLE ENGINE</h1>
+            <div class="status" id="status-text">SYSTEM: STANDBY</div>
+            <div class="status" style="font-size: 0.7em; opacity: 0.7;">
+                [🖐 OPEN: SCATTER] [✊ FIST: TREE] [🤏 PINCH: GRAB PHOTO]
+            </div>
+        </div>
+        <div id="gesture-icon"></div>
+        <div class="controls">
+            <input type="file" id="photo-input" accept="image/*" multiple style="display:none">
+            <button id="upload-btn" onclick="document.getElementById('photo-input').click()">+ Upload Photos</button>
+        </div>
+    </div>
+
+    <video id="input-video"></video>
+    <div id="canvas-container"></div>
+
+    <script>
+        // --- CONFIGURATION ---
+        const CONFIG = {
+            particleCount: 1500,
+            photoScale: 4.0,
+            colors: {
+                green: 0x2F4F4F,  // Matte Green
+                gold: 0xFFD700,   // Metallic Gold
+                red: 0x8B0000,    // Christmas Red
+                white: 0xFFFFFF
+            },
+            bloom: {
+                threshold: 0,
+                strength: 1.5,
+                radius: 0.8
+            }
+        };
+
+        // --- GLOBAL STATE ---
+        const STATE = {
+            mode: 'TREE', // TREE, SCATTER, ZOOM
+            targetRotation: { x: 0, y: 0 },
+            mouse: new THREE.Vector2(),
+            handPos: { x: 0.5, y: 0.5 }, // Normalized 0-1
+            isHandPresent: false,
+            gesture: 'NONE', // OPEN, FIST, PINCH
+            photos: [], // Array of textures
+            photoMeshes: [],
+            zoomedPhotoIndex: -1
+        };
+
+        // --- THREE.JS VARIABLES ---
+        let scene, camera, renderer, composer;
+        let particles, dummy;
+        let particleData = []; // Store positions { current, treeTarget, scatterTarget, velocity }
+        let time = 0;
+
+        // --- INITIALIZATION ---
+        async function init() {
+            // 1. Setup Scene
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 10, 40);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            container.appendChild(renderer.domElement);
+
+            // 2. Lighting
+            const ambientLight = new THREE.AmbientLight(0x404040, 2);
+            scene.add(ambientLight);
+
+            const pointLight = new THREE.PointLight(CONFIG.colors.gold, 2, 100);
+            pointLight.position.set(0, 20, 10);
+            scene.add(pointLight);
+            
+            const redLight = new THREE.PointLight(CONFIG.colors.red, 2, 100);
+            redLight.position.set(-10, 5, 10);
+            scene.add(redLight);
+
+            // 3. Post Processing (Bloom)
+            const renderScene = new THREE.examples.jsm.postprocessing.RenderPass(scene, camera);
+            const bloomPass = new THREE.examples.jsm.postprocessing.UnrealBloomPass(
+                new THREE.Vector2(window.innerWidth, window.innerHeight),
+                CONFIG.bloom.strength, CONFIG.bloom.radius, CONFIG.bloom.threshold
+            );
+            
+            composer = new THREE.examples.jsm.postprocessing.EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // 4. Create Particles
+            createParticles();
+
+            // 5. Setup MediaPipe
+            await setupMediaPipe();
+
+            // 6. Event Listeners
+            window.addEventListener('resize', onWindowResize, false);
+            document.getElementById('photo-input').addEventListener('change', handlePhotoUpload);
+
+            // 7. Start Loop
+            document.getElementById('loader').style.opacity = 0;
+            setTimeout(() => document.getElementById('loader').style.display = 'none', 1000);
+            animate();
+        }
+
+        // --- PARTICLE SYSTEM ---
+        function createParticles() {
+            // Geometry & Material
+            const geometry = new THREE.SphereGeometry(0.3, 16, 16); // Spheres
+            const material = new THREE.MeshStandardMaterial({
+                color: CONFIG.colors.gold,
+                roughness: 0.2,
+                metalness: 1.0,
+            });
+
+            // We use InstancedMesh for performance
+            particles = new THREE.InstancedMesh(geometry, material, CONFIG.particleCount);
+            particles.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+            scene.add(particles);
+
+            dummy = new THREE.Object3D();
+
+            // Generate Positions
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                // Tree Shape (Cone)
+                const y = Math.random() * 30 - 10; // Height -10 to 20
+                const percent = (y + 10) / 30; // 0 to 1
+                const radius = (1 - percent) * 10; // Cone shape
+                const angle = Math.random() * Math.PI * 2;
+                
+                // Add some randomness/volume to the shell
+                const r = radius + (Math.random() - 0.5) * 2;
+                
+                const treeX = Math.cos(angle) * r;
+                const treeZ = Math.sin(angle) * r;
+
+                // Scatter Shape (Box)
+                const scatterX = (Math.random() - 0.5) * 60;
+                const scatterY = (Math.random() - 0.5) * 40;
+                const scatterZ = (Math.random() - 0.5) * 40;
+
+                // Determine Color (Randomly assign Gold, Green, Red)
+                const colorRand = Math.random();
+                let color = new THREE.Color(CONFIG.colors.gold);
+                if (colorRand < 0.3) color.setHex(CONFIG.colors.green);
+                else if (colorRand < 0.5) color.setHex(CONFIG.colors.red);
+                
+                particles.setColorAt(i, color);
+
+                particleData.push({
+                    current: new THREE.Vector3(treeX, y, treeZ),
+                    tree: new THREE.Vector3(treeX, y, treeZ),
+                    scatter: new THREE.Vector3(scatterX, scatterY, scatterZ),
+                    speed: 0.02 + Math.random() * 0.04
+                });
+                
+                // Initial placement
+                dummy.position.set(treeX, y, treeZ);
+                dummy.updateMatrix();
+                particles.setMatrixAt(i, dummy.matrix);
+            }
+            particles.instanceColor.needsUpdate = true;
+        }
+
+        // --- PHOTO MANAGEMENT ---
+        function handlePhotoUpload(e) {
+            const files = e.target.files;
+            if (!files.length) return;
+
+            const loader = new THREE.TextureLoader();
+            
+            Array.from(files).forEach((file, index) => {
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    loader.load(event.target.result, (texture) => {
+                        createPhotoMesh(texture);
+                    });
+                };
+                reader.readAsDataURL(file);
+            });
+            
+            // Switch to scatter mode to see photos better
+            STATE.mode = 'SCATTER';
+        }
+
+        function createPhotoMesh(texture) {
+            // Aspect ratio correction
+            const aspect = texture.image.width / texture.image.height;
+            const width = CONFIG.photoScale;
+            const height = width / aspect;
+
+            const geometry = new THREE.PlaneGeometry(width, height);
+            const material = new THREE.MeshBasicMaterial({ 
+                map: texture, 
+                side: THREE.DoubleSide,
+                transparent: true 
+            });
+            
+            const mesh = new THREE.Mesh(geometry, material);
+            
+            // Random scatter position
+            mesh.position.set(
+                (Math.random() - 0.5) * 40,
+                (Math.random() - 0.5) * 30,
+                (Math.random() - 0.5) * 20
+            );
+            
+            // Save initial data for animation
+            mesh.userData = {
+                scatterPos: mesh.position.clone(),
+                scatterRot: new THREE.Euler(0, Math.random() * Math.PI, 0),
+                treePos: new THREE.Vector3((Math.random()-0.5)*10, Math.random()*20 - 5, (Math.random()-0.5)*10), // Inside tree
+                velocity: new THREE.Vector3(0,0,0)
+            };
+
+            scene.add(mesh);
+            STATE.photoMeshes.push(mesh);
+        }
+
+        // --- MEDIAPIPE SETUP ---
+        async function setupMediaPipe() {
+            const videoElement = document.getElementById('input-video');
+            
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandsResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640,
+                height: 480
+            });
+            
+            cameraUtils.start();
+        }
+
+        function onHandsResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                STATE.isHandPresent = true;
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 1. Calculate Hand Center (Palm) - Approx using Wrist(0), IndexBase(5), PinkyBase(17)
+                const palmX = (landmarks[0].x + landmarks[5].x + landmarks[17].x) / 3;
+                const palmY = (landmarks[0].y + landmarks[5].y + landmarks[17].y) / 3;
+                
+                // Invert X because camera is mirrored
+                STATE.handPos.x = 1 - palmX; 
+                STATE.handPos.y = palmY;
+
+                // 2. Gesture Recognition
+                detectGesture(landmarks);
+
+            } else {
+                STATE.isHandPresent = false;
+            }
+        }
+
+        function detectGesture(lm) {
+            // Helper: Distance between two points
+            const dist = (i, j) => Math.sqrt(Math.pow(lm[i].x - lm[j].x, 2) + Math.pow(lm[i].y - lm[j].y, 2));
+
+            // A. Pinch Detection (Thumb Tip 4 and Index Tip 8)
+            const pinchDist = dist(4, 8);
+            
+            // B. Fist vs Open Detection
+            // Check distance of finger tips to wrist (0)
+            const tips = [8, 12, 16, 20];
+            let extendedFingers = 0;
+            tips.forEach(tip => {
+                if (dist(tip, 0) > 0.3) extendedFingers++; // Threshold varies by distance to camera
+            });
+            
+            // Ideally use relative comparison (Tip vs PIP joint)
+            const isFingerOpen = (tip, pip) => dist(tip, 0) > dist(pip, 0) * 1.5;
+            let openCount = 0;
+            if (isFingerOpen(8, 6)) openCount++;
+            if (isFingerOpen(12, 10)) openCount++;
+            if (isFingerOpen(16, 14)) openCount++;
+            if (isFingerOpen(20, 18)) openCount++;
+
+            let newGesture = 'NONE';
+            
+            if (pinchDist < 0.05) {
+                newGesture = 'PINCH';
+            } else if (openCount >= 3) {
+                newGesture = 'OPEN';
+            } else if (openCount === 0) {
+                newGesture = 'FIST';
+            }
+
+            // State Transition Logic
+            const icon = document.getElementById('gesture-icon');
+            const status = document.getElementById('status-text');
+
+            if (STATE.gesture !== newGesture) {
+                STATE.gesture = newGesture;
+                
+                // Update UI
+                if(newGesture === 'OPEN') {
+                    icon.innerHTML = '🖐'; 
+                    icon.style.opacity = 1;
+                    status.innerHTML = "SYSTEM: SCATTER MODE";
+                    STATE.mode = 'SCATTER';
+                    STATE.zoomedPhotoIndex = -1; // Reset zoom
+                } else if (newGesture === 'FIST') {
+                    icon.innerHTML = '✊'; 
+                    icon.style.opacity = 1;
+                    status.innerHTML = "SYSTEM: TREE ASSEMBLY";
+                    STATE.mode = 'TREE';
+                    STATE.zoomedPhotoIndex = -1;
+                } else if (newGesture === 'PINCH') {
+                    icon.innerHTML = '🤏'; 
+                    icon.style.opacity = 1;
+                    status.innerHTML = "SYSTEM: GRABBING";
+                    // Only trigger Zoom if we were in Scatter mode and have photos
+                    if (STATE.mode === 'SCATTER' && STATE.photoMeshes.length > 0) {
+                        STATE.mode = 'ZOOM';
+                        // Pick a photo to zoom (in a real app, raycast from hand position)
+                        // Here we just cycle or pick random for demo effect
+                        STATE.zoomedPhotoIndex = Math.floor(Math.random() * STATE.photoMeshes.length);
+                    }
+                } else {
+                    icon.style.opacity = 0;
+                }
+            }
+        }
+
+        // --- MAIN ANIMATION LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            time += 0.01;
+
+            // 1. Camera / World Rotation based on Hand
+            if (STATE.isHandPresent && STATE.mode === 'SCATTER') {
+                // Map hand X (0-1) to Rotation Y (-PI to PI)
+                const targetRotX = (STATE.handPos.y - 0.5) * 1.0;
+                const targetRotY = (STATE.handPos.x - 0.5) * 2.0;
+                
+                scene.rotation.x += (targetRotX - scene.rotation.x) * 0.05;
+                scene.rotation.y += (targetRotY - scene.rotation.y) * 0.05;
+            } else if (STATE.mode === 'TREE') {
+                 // Auto rotate tree slowly
+                 scene.rotation.y += 0.005;
+                 scene.rotation.x *= 0.95; // Reset tilt
+            }
+
+            // 2. Update Particles
+            let targetVector;
+            
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const data = particleData[i];
+
+                if (STATE.mode === 'TREE') {
+                    targetVector = data.tree;
+                } else {
+                    // Scatter or Zoom mode (background particles scatter)
+                    targetVector = data.scatter;
+                }
+
+                // Lerp current position to target
+                data.current.lerp(targetVector, data.speed);
+                
+                // Add some floating noise
+                const noiseY = Math.sin(time + data.current.x) * 0.05;
+
+                dummy.position.copy(data.current);
+                dummy.position.y += noiseY;
+
+                // Scale effect: Shrink a bit in scatter, full size in tree
+                const scale = STATE.mode === 'TREE' ? 1.0 : 0.6;
+                dummy.scale.setScalar(scale);
+                
+                dummy.updateMatrix();
+                particles.setMatrixAt(i, dummy.matrix);
+            }
+            particles.instanceMatrix.needsUpdate = true;
+
+            // 3. Update Photos
+            STATE.photoMeshes.forEach((mesh, index) => {
+                let targetPos, targetRot, targetScale;
+
+                if (STATE.mode === 'TREE') {
+                    // Hide photos inside the tree or make them float around base
+                    targetPos = mesh.userData.treePos;
+                    targetRot = mesh.userData.scatterRot; // Just keep random rot
+                    targetScale = 0; // Hide them effectively
+                } 
+                else if (STATE.mode === 'ZOOM') {
+                    if (index === STATE.zoomedPhotoIndex) {
+                        // Move to center front of camera
+                        // Note: Scene is rotated, so we need to counter-act or just place in front of camera
+                        // Simpler: Place relative to scene but close to 0,0,20
+                        targetPos = new THREE.Vector3(0, 0, 20).applyMatrix4(scene.matrixWorld.clone().invert());
+                        targetRot = new THREE.Euler(-scene.rotation.x, -scene.rotation.y, 0); // Face camera
+                        targetScale = 2.0;
+                    } else {
+                        // Push others back
+                        targetPos = mesh.userData.scatterPos;
+                        targetRot = mesh.userData.scatterRot;
+                        targetScale = 0.5;
+                    }
+                }
+                else { // SCATTER
+                    targetPos = mesh.userData.scatterPos;
+                    targetRot = mesh.userData.scatterRot;
+                    targetScale = 1.0;
+                    
+                    // Gentle float
+                    targetPos.y += Math.sin(time + index) * 0.02;
+                }
+
+                mesh.position.lerp(targetPos, 0.05);
+                // Simple rotation interpolation
+                mesh.rotation.x += (targetRot.x - mesh.rotation.x) * 0.05;
+                mesh.rotation.y += (targetRot.y - mesh.rotation.y) * 0.05;
+                mesh.rotation.z += (targetRot.z - mesh.rotation.z) * 0.05;
+                
+                const currentScale = mesh.scale.x;
+                const nextScale = currentScale + (targetScale - currentScale) * 0.1;
+                mesh.scale.setScalar(nextScale);
+            });
+
+            // 4. Render
+            composer.render();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // Start
+        init();
+
+    </script>
+</body>
+</html>
